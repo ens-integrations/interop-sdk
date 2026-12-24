@@ -1,5 +1,14 @@
-import { Address, createPublicClient, Hex, http, namehash, parseAbi } from "viem";
+import {
+    createPublicClient,
+    decodeFunctionResult,
+    encodeFunctionData,
+    http,
+    namehash,
+    parseAbi,
+    toHex,
+} from "viem";
 import * as chains from "viem/chains";
+import { packetToBytes } from "viem/ens";
 
 import { decodeAddress } from "../address/index.js";
 import { ChainTypeName } from "../constants/interopAddress.js";
@@ -8,56 +17,28 @@ import { getRpcUrl } from "./getRpcUrl.js";
 /** Default onchain ENS registry domain for chain resolution. */
 export const DEFAULT_REGISTRY_DOMAIN = "on.eth";
 
-// Standard ENS registry address (same on all networks)
-const ENS_REGISTRY_ADDRESS: Address = "0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e";
-
-// Registry ABI for resolver lookup
-const ENS_REGISTRY_ABI = parseAbi(["function resolver(bytes32 node) view returns (address)"]);
-
-// ChainResolver ABI - direct getter takes the label string (not labelhash)
-const CHAIN_RESOLVER_ABI = parseAbi([
-    "function interoperableAddress(string label) view returns (bytes)",
+// Universal Resolver ABI - canonical entry point for ENS resolution (ENSv1 and ENSv2)
+const UNIVERSAL_RESOLVER_ABI = parseAbi([
+    "function resolve(bytes name, bytes data) view returns (bytes result, address resolver)",
 ]);
+
+// ENSIP-24 data record holding the ERC-7930 address of a chain
+const DATA_RESOLVER_ABI = parseAbi([
+    "function data(bytes32 node, string key) view returns (bytes)",
+]);
+const INTEROPERABLE_ADDRESS_KEY = "interoperable-address";
 
 export interface ResolvedChainFromRegistry {
     chainType: ChainTypeName;
     chainReference: string;
 }
 
-// Cache resolver address promises per registry domain (essentially static, only changes if ENS record is updated)
-const resolverCache = new Map<string, Promise<Address | null>>();
-
 // Cache resolution promises per label+domain pair — deduplicates concurrent requests
 const resolutionCache = new Map<string, Promise<ResolvedChainFromRegistry | null>>();
 
-/** Clears the resolver and resolution caches. Useful for testing. */
+/** Clears the resolution cache. Useful for testing. */
 export function clearRegistryCache(): void {
-    resolverCache.clear();
     resolutionCache.clear();
-}
-
-async function getResolverAddress(
-    registryDomain: string,
-    rpcUrl?: string,
-): Promise<Address | null> {
-    const client = createPublicClient({
-        chain: chains.mainnet,
-        transport: http(getRpcUrl(rpcUrl)),
-    });
-
-    const registryNode = namehash(registryDomain);
-    const resolverAddress = await client.readContract({
-        address: ENS_REGISTRY_ADDRESS,
-        abi: ENS_REGISTRY_ABI,
-        functionName: "resolver",
-        args: [registryNode],
-    });
-
-    const resolverAddr = resolverAddress as Address | undefined;
-    if (!resolverAddr || resolverAddr === "0x0000000000000000000000000000000000000000") {
-        return null;
-    }
-    return resolverAddr;
 }
 
 async function resolveLabel(
@@ -65,8 +46,8 @@ async function resolveLabel(
     registryDomain: string,
     rpcUrl?: string,
 ): Promise<ResolvedChainFromRegistry | null> {
-    const resolverAddr = await getCachedResolver(registryDomain, rpcUrl);
-    if (!resolverAddr) {
+    // A label is a single name segment: the registry would resolve "base.foo" as "base"
+    if (label.includes(".")) {
         return null;
     }
 
@@ -75,18 +56,35 @@ async function resolveLabel(
         transport: http(getRpcUrl(rpcUrl)),
     });
 
-    const interopAddrBytes = await client.readContract({
-        address: resolverAddr,
-        abi: CHAIN_RESOLVER_ABI,
-        functionName: "interoperableAddress",
-        args: [label],
+    const name = `${label}.${registryDomain}`;
+    const [result] = await client.readContract({
+        address: chains.mainnet.contracts.ensUniversalResolver.address,
+        abi: UNIVERSAL_RESOLVER_ABI,
+        functionName: "resolve",
+        args: [
+            toHex(packetToBytes(name)),
+            encodeFunctionData({
+                abi: DATA_RESOLVER_ABI,
+                functionName: "data",
+                args: [namehash(name), INTEROPERABLE_ADDRESS_KEY],
+            }),
+        ],
     });
-
-    if (!interopAddrBytes || interopAddrBytes === "0x") {
+    if (result === "0x") {
         return null;
     }
 
-    const decoded = decodeAddress(interopAddrBytes as Hex, { representation: "text" });
+    const interopAddrBytes = decodeFunctionResult({
+        abi: DATA_RESOLVER_ABI,
+        functionName: "data",
+        data: result,
+    });
+
+    if (interopAddrBytes === "0x") {
+        return null;
+    }
+
+    const decoded = decodeAddress(interopAddrBytes, { representation: "text" });
     if (decoded.chainReference == null) {
         return null;
     }
@@ -96,26 +94,12 @@ async function resolveLabel(
     };
 }
 
-function getCachedResolver(registryDomain: string, rpcUrl?: string): Promise<Address | null> {
-    const existing = resolverCache.get(registryDomain);
-    if (existing) return existing;
-
-    const promise = getResolverAddress(registryDomain, rpcUrl).catch((error) => {
-        // Evict on error so the next call retries
-        resolverCache.delete(registryDomain);
-        throw error;
-    });
-    resolverCache.set(registryDomain, promise);
-    return promise;
-}
-
 /**
  * Resolves a chain label to chainType and chainReference using an onchain ENS-based registry.
  *
- * This implements forward resolution via the ChainResolver contract:
- * 1. Gets the resolver for the registry domain (e.g., on.eth) from ENS registry
- * 2. Calls interoperableAddress(label) on the resolver with the label string
- * 3. Decodes the returned ERC-7930 binary format
+ * This implements forward resolution via the ENS Universal Resolver:
+ * 1. Resolves the "interoperable-address" data record (ENSIP-24) of `<label>.<registryDomain>`
+ * 2. Decodes the returned ERC-7930 binary format
  *
  * Results are cached in memory. Concurrent calls for the same label+domain share a single
  * in-flight request. Transient errors are not cached and will be retried on the next call.
