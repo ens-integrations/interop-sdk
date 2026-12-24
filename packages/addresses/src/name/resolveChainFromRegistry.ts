@@ -46,6 +46,11 @@ async function resolveLabel(
     registryDomain: string,
     rpcUrl?: string,
 ): Promise<ResolvedChainFromRegistry | null> {
+    // A label is a single name segment: the registry would resolve "base.foo" as "base"
+    if (label.includes(".")) {
+        return null;
+    }
+
     const client = createPublicClient({
         chain: chains.mainnet,
         transport: http(getRpcUrl(rpcUrl)),

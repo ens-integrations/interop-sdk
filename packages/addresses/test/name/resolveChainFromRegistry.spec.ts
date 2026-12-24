@@ -96,6 +96,13 @@ describe("resolveChainFromRegistry", () => {
         expect(mockReadContract).toHaveBeenCalledTimes(1);
     });
 
+    it("returns null for a label with a dot without querying the registry", async () => {
+        const result = await resolveChainFromRegistry("base.foo", "on.eth");
+
+        expect(result).toBeNull();
+        expect(mockReadContract).not.toHaveBeenCalled();
+    });
+
     it("returns null on RPC error (allows fallback)", async () => {
         mockReadContract.mockRejectedValue(new Error("RPC error"));
 
